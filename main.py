@@ -24,6 +24,7 @@ from src.build_validation import (
     should_create_release,
     validate_chart_id_stability,
     validate_db_schema_and_data,
+    validate_inf_pack_id_stability,
     validate_latest_manifest,
     write_latest_manifest,
 )
@@ -369,6 +370,10 @@ def main():  # pylint: disable=too-many-locals,too-many-branches,too-many-statem
                     new_sqlite_path=sqlite_path,
                     missing_policy=chart_id_missing_policy,
                 )
+                validate_inf_pack_id_stability(
+                    old_sqlite_path=previous_sqlite_path,
+                    new_sqlite_path=sqlite_path,
+                )
 
             release_needed = should_create_release(previous_sqlite_path, sqlite_path)
 
@@ -394,7 +399,7 @@ def main():  # pylint: disable=too-many-locals,too-many-branches,too-many-statem
                 generated_at=manifest.get("generated_at"),
             )
         elif upload_to_release:
-            print("SKIPPED: no release-worthy music/chart changes")
+            print("SKIPPED: no release-worthy music/chart/inf_pack changes")
 
         if discord_webhook:
             msg_lines = [

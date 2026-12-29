@@ -9,11 +9,14 @@ from urllib.error import HTTPError
 import pytest
 
 from src.sqlite_builder import (
+    DEFAULT_INF_PACK_CSV_PATH,
     apply_inf_unlock_information,
     ensure_schema,
     fetch_inf_music_index_html,
+    load_inf_pack_rows_from_csv,
     parse_inf_unlock_entries_from_music_index_html,
     reset_all_music_active_flags,
+    seed_inf_pack_table,
     upsert_music,
 )
 
@@ -357,3 +360,55 @@ def test_parse_inf_unlock_entries_from_music_index_html_parses_sale_pack_and_new
     assert ("#CMFLG", "bit", None) in rows
     assert ("Banger Banger Banger Banger", "bit", None) in rows
     assert ("Song Sale Pack", "pack", "楽曲パック vol.7( 21 SPADA )") in rows
+@pytest.mark.light
+def test_repository_inf_pack_csv_preserves_existing_42_ids_on_clean_and_incremental_seed(
+    tmp_path: Path,
+):
+    rows = load_inf_pack_rows_from_csv(DEFAULT_INF_PACK_CSV_PATH)
+    assert len(rows) >= 47
+    assert rows[0].pack_code == "inf_pack_vol_29"
+    assert rows[41].pack_code == "inf_pack_vol_01"
+
+    clean_db = tmp_path / "clean.sqlite"
+    with sqlite3.connect(clean_db) as conn:
+        ensure_schema(conn)
+        seed_inf_pack_table(conn, DEFAULT_INF_PACK_CSV_PATH)
+        conn.commit()
+        clean_rows = conn.execute(
+            "SELECT inf_pack_id, pack_code, display_order FROM inf_pack ORDER BY inf_pack_id"
+        ).fetchall()
+
+    assert len(clean_rows) == len(rows)
+    for idx in range(42):
+        assert clean_rows[idx][0] == idx + 1
+        assert clean_rows[idx][1] == rows[idx].pack_code
+    for idx in range(42, len(rows)):
+        assert clean_rows[idx][0] == idx + 1
+        assert clean_rows[idx][0] >= 43
+        assert clean_rows[idx][2] >= 43
+
+    old_csv = tmp_path / "old_inf_pack.csv"
+    old_lines = ["pack_code,pack_name,display_order"]
+    for row in rows[:42]:
+        old_lines.append(f'{row.pack_code},"{row.pack_name}",{row.display_order}')
+    old_csv.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+
+    inc_db = tmp_path / "incremental.sqlite"
+    with sqlite3.connect(inc_db) as conn:
+        ensure_schema(conn)
+        seed_inf_pack_table(conn, str(old_csv))
+        conn.commit()
+        before_map = dict(
+            conn.execute("SELECT pack_code, inf_pack_id FROM inf_pack").fetchall()
+        )
+        seed_inf_pack_table(conn, DEFAULT_INF_PACK_CSV_PATH)
+        conn.commit()
+        after_map = dict(
+            conn.execute("SELECT pack_code, inf_pack_id FROM inf_pack").fetchall()
+        )
+
+    assert len(before_map) == 42
+    for pack_code, old_id in before_map.items():
+        assert after_map[pack_code] == old_id
+    for row in rows[42:]:
+        assert after_map[row.pack_code] >= 43

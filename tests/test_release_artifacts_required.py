@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from src.build_validation import validate_chart_id_stability
+from src.build_validation import (
+    validate_chart_id_stability,
+    validate_inf_pack_id_stability,
+)
 
 
 def _sha256_hex(path: Path) -> str:
@@ -193,3 +196,15 @@ def test_chart_id_stability_against_baseline(baseline_sqlite_path: Path, artifac
         missing_policy="warn",
     )
     assert summary["old_total"] == 0 or summary["shared_total"] > 0
+
+
+@pytest.mark.required
+@pytest.mark.full
+def test_inf_pack_id_stability_against_baseline(baseline_sqlite_path: Path, artifact_paths: dict):
+    """baseline との比較で既存 inf_pack_id の永続性を検証する。"""
+    sqlite_path: Path = artifact_paths["sqlite_path"]
+    summary = validate_inf_pack_id_stability(
+        old_sqlite_path=str(baseline_sqlite_path),
+        new_sqlite_path=str(sqlite_path),
+    )
+    assert summary["old_total"] == 0 or summary["shared_total"] == summary["old_total"]

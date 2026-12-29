@@ -380,7 +380,7 @@ jobs:
           if os.environ.get("BASELINE_BOOTSTRAP") != "1":
               baseline_path = os.environ["BASELINE_SQLITE_PATH"]
           if not should_create_release(baseline_path, str(sqlite_path)):
-              print("skip publish: no release-worthy music/chart changes")
+              print("skip publish: no release-worthy music/chart/inf_pack changes")
               raise SystemExit(0)
 
           release_notes = "\n".join(

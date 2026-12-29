@@ -506,16 +506,111 @@ def validate_chart_id_stability(
     }
 
 
-def _load_release_keys(sqlite_path: str) -> tuple[dict, dict]:
-    """Load activity flags by music and chart natural keys."""
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name});").fetchall()}
+
+
+def _load_inf_pack_code_map(sqlite_path: str) -> dict[str, int] | None:
+    """Load inf_pack_id by stable business key pack_code, or None if table is absent."""
     conn = sqlite3.connect(sqlite_path)
     try:
-        music = {
-            textage_id: (is_ac_active, is_inf_active)
-            for textage_id, is_ac_active, is_inf_active in conn.execute(
-                "SELECT textage_id, is_ac_active, is_inf_active FROM music"
-            )
+        if not _table_exists(conn, "inf_pack"):
+            return None
+        rows = conn.execute("SELECT pack_code, inf_pack_id FROM inf_pack").fetchall()
+        return {str(pack_code): int(inf_pack_id) for pack_code, inf_pack_id in rows}
+    finally:
+        conn.close()
+
+
+def validate_inf_pack_id_stability(
+    old_sqlite_path: str,
+    new_sqlite_path: str,
+) -> dict:
+    """Validate that existing inf_pack.pack_code -> inf_pack_id mappings never shift."""
+    old_map = _load_inf_pack_code_map(old_sqlite_path)
+    new_map = _load_inf_pack_code_map(new_sqlite_path) or {}
+    if not old_map:
+        return {
+            "old_total": 0,
+            "new_total": len(new_map),
+            "shared_total": 0,
+            "new_only_total": len(new_map),
         }
+
+    missing_in_new: list[str] = []
+    mismatches: list[tuple[str, int, int]] = []
+    for pack_code, old_id in old_map.items():
+        new_id = new_map.get(pack_code)
+        if new_id is None:
+            missing_in_new.append(pack_code)
+            continue
+        if new_id != old_id:
+            mismatches.append((pack_code, old_id, new_id))
+
+    if mismatches:
+        sample = ", ".join(
+            f"{pack_code} old={old_id} new={new_id}"
+            for pack_code, old_id, new_id in mismatches[:10]
+        )
+        raise RuntimeError(
+            f"inf_pack_id mismatches detected ({len(mismatches)}): {sample}"
+        )
+
+    if missing_in_new:
+        sample = ", ".join(sorted(missing_in_new)[:10])
+        raise RuntimeError(
+            "new sqlite is missing inf_pack rows from old sqlite "
+            f"({len(missing_in_new)}): {sample}"
+        )
+
+    return {
+        "old_total": len(old_map),
+        "new_total": len(new_map),
+        "shared_total": len(old_map),
+        "new_only_total": len(new_map) - len(old_map),
+    }
+
+
+def _load_release_keys(sqlite_path: str) -> tuple[dict, dict, dict]:
+    """Load activity/unlock state by music, chart, and inf_pack natural keys."""
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        music_columns = _table_columns(conn, "music")
+        has_inf_unlock = (
+            "inf_unlock_type" in music_columns and "inf_pack_id" in music_columns
+        )
+        if has_inf_unlock:
+            music = {
+                textage_id: (
+                    is_ac_active,
+                    is_inf_active,
+                    inf_unlock_type,
+                    inf_pack_id,
+                )
+                for textage_id, is_ac_active, is_inf_active, inf_unlock_type, inf_pack_id
+                in conn.execute(
+                    """
+                    SELECT textage_id, is_ac_active, is_inf_active,
+                           inf_unlock_type, inf_pack_id
+                    FROM music
+                    """
+                )
+            }
+        else:
+            music = {
+                textage_id: (is_ac_active, is_inf_active, None, None)
+                for textage_id, is_ac_active, is_inf_active in conn.execute(
+                    "SELECT textage_id, is_ac_active, is_inf_active FROM music"
+                )
+            }
         chart = {
             (textage_id, play_style, difficulty): (is_ac_active, is_inf_active)
             for textage_id, play_style, difficulty, is_ac_active, is_inf_active
@@ -527,7 +622,19 @@ def _load_release_keys(sqlite_path: str) -> tuple[dict, dict]:
                 """
             )
         }
-        return music, chart
+        if _table_exists(conn, "inf_pack"):
+            inf_pack = {
+                pack_code: (inf_pack_id, pack_name, display_order)
+                for pack_code, inf_pack_id, pack_name, display_order in conn.execute(
+                    """
+                    SELECT pack_code, inf_pack_id, pack_name, display_order
+                    FROM inf_pack
+                    """
+                )
+            }
+        else:
+            inf_pack = {}
+        return music, chart, inf_pack
     finally:
         conn.close()
 
@@ -536,7 +643,7 @@ def should_create_release(
     previous_sqlite_path: str | None,
     new_sqlite_path: str,
 ) -> bool:
-    """Decide publication from additions and scoped activity changes only.
+    """Decide publication from additions, activity, or INFINITAS unlock/pack changes.
 
     The previous path must refer to the latest published release, not a skipped
     build. A missing path means there is no comparable published SQLite yet.
@@ -544,8 +651,8 @@ def should_create_release(
     if previous_sqlite_path is None:
         return True
 
-    old_music, old_chart = _load_release_keys(previous_sqlite_path)
-    new_music, new_chart = _load_release_keys(new_sqlite_path)
+    old_music, old_chart, old_inf_pack = _load_release_keys(previous_sqlite_path)
+    new_music, new_chart, new_inf_pack = _load_release_keys(new_sqlite_path)
 
     for table, old_rows, new_rows in (
         ("music", old_music, new_music),
@@ -558,6 +665,9 @@ def should_create_release(
                 f"new sqlite is missing {table} rows from published release "
                 f"({len(missing)}): {sample}"
             )
+
+    if old_inf_pack != new_inf_pack:
+        return True
 
     return any(
         key not in old_rows or flags != old_rows[key]
